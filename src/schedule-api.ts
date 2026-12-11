@@ -1,8 +1,13 @@
 import employees from '../data/employees.json';
 import local from '../data/schedule.json';
 
-export type ScheduleDay = typeof local.days[number];
+type SeedDay = typeof local.days[number];
+type SeedShift = SeedDay['staff'][number];
+export type Visit = SeedShift['visits'][number] & {id?: string};
+export type ScheduleDay = Omit<SeedDay,'staff'> & {staff: (Omit<SeedShift,'visits'> & {visits: Visit[]})[]};
+export type VisitInput = {date:string;employeeId:string;patient:string;start:number;si:number;ui:number};
 export const localSchedule = local;
+const endpoint = import.meta.env.VITE_SCHEDULE_API_URL || '/api/external-schedule';
 const record = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 const integer = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v);
@@ -12,7 +17,7 @@ function parse(payload: unknown): ScheduleDay[] {
     throw new Error('Неверный период расписания');
   }
   const inputDays = payload.days as unknown[];
-  const seenPatients = new Set<string>();
+  const seenIds = new Set<string>();
   return local.days.map(expected => {
     const day: unknown = inputDays.find((d: unknown) => record(d) && d.date === expected.date);
     if (!record(day) || day.closed !== expected.closed || !Array.isArray(day.staff) || day.staff.length !== expected.staff.length) {
@@ -27,22 +32,22 @@ function parse(payload: unknown): ScheduleDay[] {
       const pause = {start,end};
       const visits = (shift.visits as unknown[]).map(v => {
         if (!record(v)) throw new Error('Неверный формат приёма');
-        const {start,end,si,ui,patient} = v;
-        if (!integer(start) || !integer(end) || start % 5 || end % 5 || !integer(si) || !integer(ui) || typeof patient !== 'string' || !/^P-\d{4,}$/.test(patient)) throw new Error('Неверные поля приёма');
+        const {start,end,si,ui,patient,id:visitId} = v;
+        if (!integer(start) || !integer(end) || start % 5 || end % 5 || !integer(si) || !integer(ui) || typeof patient !== 'string' || !patient.trim() || patient.length > 80) throw new Error('Неверные поля приёма');
         const sub = employee.services[si]?.subServices[ui];
-        if (!sub || end-start !== Math.ceil((sub.durationMinutes ?? 30)/5)*5 || end <= start || seenPatients.has(patient)) throw new Error('Неверная услуга, длительность или ID приёма');
-        seenPatients.add(patient);
-        return {start,end,si,ui,patient};
+        if (!sub || end-start !== Math.ceil((sub.durationMinutes ?? 30)/5)*5 || end <= start) throw new Error('Неверная услуга, длительность или ID приёма');
+
+        if (visitId !== undefined) {
+          if (typeof visitId !== 'string' || !visitId || seenIds.has(visitId)) throw new Error('Неверный ID приёма');
+          seenIds.add(visitId);
+        }
+        return {start,end,si,ui,patient,id:visitId};
       });
       let last = 480;
-      const gaps: number[] = [];
       for (const b of [pause,...visits].sort((a,b) => a.start-b.start)) {
         if (b.start < last || b.end > 1140) throw new Error('Приём вне смены или пересечение');
-        if (b.start > last) gaps.push(b.start-last);
         last = b.end;
       }
-      if (last < 1140) gaps.push(1140-last);
-      if (!gaps.length || gaps.some(n => n < 30 || n > 120)) throw new Error('Неверная длительность свободного окна');
       return {id,break:pause,visits};
     });
     return {date: expected.date, closed: expected.closed, staff};
@@ -58,11 +63,37 @@ export function coverageIssues(days: ScheduleDay[]): string[] {
 }
 
 export async function fetchExternalSchedule(signal: AbortSignal): Promise<ScheduleDay[] | null> {
-  const endpoint = import.meta.env.VITE_SCHEDULE_API_URL || '/api/external-schedule';
   try {
     const response = await fetch(endpoint, {signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]), headers: {Accept:'application/json'}});
     return response.ok ? parse(await response.json()) : null;
   } catch {
     return null;
   }
+}
+
+export function windowIssues(days: ScheduleDay[]): string[] {
+  return days.flatMap(d => d.staff.flatMap(s => {
+    const gaps = [];
+    let last = 480;
+    for (const busy of [s.break,...s.visits].sort((a,b)=>a.start-b.start)) {
+      if (busy.start > last) gaps.push(busy.start-last);
+      last = busy.end;
+    }
+    if (last < 1140) gaps.push(1140-last);
+    const invalid = gaps.filter(n=>n<30 || n>120);
+    return !gaps.length || invalid.length ? [`${d.date} · ${employees.find(e=>e.id===s.id)?.name}: ${invalid.join(', ') || 'нет свободных окон'}${invalid.length ? ' мин.' : ''}`] : [];
+  }));
+}
+
+export async function mutateVisit(method:'POST'|'PUT'|'DELETE', id?:string, input?:VisitInput): Promise<ScheduleDay[]> {
+  const url = id ? `${endpoint.replace(/\/$/,'')}/${encodeURIComponent(id)}` : endpoint;
+  let res: Response;
+  try {
+    res = await fetch(url,{method,signal:AbortSignal.timeout(8000),...(input ? {headers:{'Content-Type':'application/json'},body:JSON.stringify(input)} : {})});
+  } catch {
+    throw new Error('Не удалось получить ответ API. Обновите страницу перед повторной попыткой.');
+  }
+  const payload: unknown = await res.json().catch(()=>null);
+  if (!res.ok) throw new Error(record(payload) && typeof payload.error==='string' ? payload.error : `Запись не обновлена: ошибка API (${res.status}).`);
+  try {return parse(payload);} catch {throw new Error('API вернул неизвестный формат. Обновите страницу перед повторной попыткой.');}
 }
